@@ -106,6 +106,7 @@ class _ModbusTcpTransport:
         self.host = host
         self.port = port
         self.unit_id = unit_id
+        self.timeout = timeout
         self.transaction_id = 0
         self.debug = debug
         self.socket = socket.create_connection((host, port), timeout)
@@ -162,25 +163,33 @@ class _ModbusTcpTransport:
         start = time.monotonic()
         self.socket.sendall(frame)
 
-        # Read the 7-byte MBAP response header.
-        resp_header = self.socket.recv(7)
-        if self.debug:
-            print(f"MinimalModbus debug mode. Received MBAP header: {_describe_bytes(resp_header)}")
+        rx_transaction = None
+        while rx_transaction != self.transaction_id:
+            # Read the 7-byte MBAP response header.
+            resp_header = self.socket.recv(7)
+            if self.debug:
+                print(f"MinimalModbus debug mode. Received MBAP header: {_describe_bytes(resp_header)}")
 
-        # Unpack MBAP: transaction, protocol, length, unit
-        rx_transaction, rx_protocol, length, rx_unit = struct.unpack('>HHHB', resp_header)
-        if self.debug:
-            print(f"  Parsed MBAP -> transaction={rx_transaction}, protocol={rx_protocol}, "
-                  f"length={length}, unit={rx_unit}")
+            # Unpack MBAP: transaction, protocol, length, unit
+            rx_transaction, rx_protocol, length, rx_unit = struct.unpack('>HHHB', resp_header)
+            if self.debug:
+                print(f"  Parsed MBAP -> transaction={rx_transaction}, protocol={rx_protocol}, "
+                      f"length={length}, unit={rx_unit}")
 
-        # Length includes unit_id + PDU, so subtract 1
-        pdu_length = length - 1
-        if self.debug:
-            print(f"  Expecting {pdu_length} bytes of PDU")
+            # Length includes unit_id + PDU, so subtract 1
+            pdu_length = length - 1
+            if self.debug:
+                print(f"  Expecting {pdu_length} bytes of PDU")
 
-        # Read the remaining PDU bytes.
-        pdu_only = self.socket.recv(pdu_length)
-        end = time.monotonic()
+            # Read the remaining PDU bytes.
+            pdu_only = self.socket.recv(pdu_length)
+            end = time.monotonic()
+            if rx_transaction != self.transaction_id:
+                if self.debug:
+                    print(f"Received MBAP header with unexpected Transaction ID {rx_transaction}, expected {self.transaction_id}")
+                if end - start > self.timeout:
+                    raise TimeoutError(f"Modbus TCP query timeout at {(end - start) * 1000:.1f} ms")
+                continue
 
         # Record end time and compute round-trip duration.
         self._latest_roundtrip_time = end - start
@@ -189,7 +198,7 @@ class _ModbusTcpTransport:
             print(f"  Roundtrip time: {(self._latest_roundtrip_time * 1000):.1f} ms")
 
         # Return the raw PDU (function code + data)
-        return pdu_only
+        return pdu_only[1:]
 
 # ######################## #
 # Modbus instrument object #
@@ -301,7 +310,7 @@ class Instrument:
                 host=host_str,
                 port=int(port_str),
                 unit_id=self.address,
-                timeout=0.05,
+                timeout=0.5,
                 debug=self.debug,
             )
             return
